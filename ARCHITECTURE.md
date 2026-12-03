@@ -161,7 +161,7 @@ vuln-analyzer/
 3. **準備評估用測試 repo**：建一個小型 demo repo，裡面刻意放「用到漏洞套件」和「有漏洞但沒被呼叫」兩種情況各一個，作為之後驗證 precision/recall 的 ground truth
 4. **Context Locator**（確定性層）：寫 `code_locator.py`，對目標 repo 做靜態 grep/import 比對，判斷某套件是否被實際 import/呼叫，並抓出呼叫片段；拿步驟 3 的 demo repo 跑測試，確認「有用到/沒用到」能正確分辨
 5. **串起步驟 2+4**：跑一次真實 Trivy 掃描 → 過一遍 Context Locator，先用 `print`/存 JSON 看中間結果是否合理，這時還沒有 LLM 介入
-6. **LLM 情境分析層**：設計 prompt（CVE描述+呼叫片段 → 可利用性判斷+理由+修補建議文字），用 Claude Haiku 5.5 API 跑單一漏洞的測試呼叫，確認輸出格式穩定（建議用 structured output 或要求固定 JSON 格式方便後續解析）
+6. **LLM 情境分析層**：設計 prompt（CVE描述+呼叫片段 → 可利用性判斷+理由+修補建議文字）。**實作決定（2026-12）**：先做「手動模式」——`write_prompt_files()` 把每個漏洞的 prompt 存成檔案，人工貼到 Claude.ai 聊天視窗，再把回覆的 JSON 存成對應的 `.response.json`，`read_verdict_responses()` 讀回來；這樣在確定 prompt 設計和輸出格式真的好用之前不花一分錢。prompt 範本與 JSON 解析邏輯（`parse_verdict_response()`）跟之後要接的 API 模式共用，之後接 Claude API 只要多加一個呼叫函式，不用重寫這層
 7. **Risk Ranker**：寫 CVSS + 可達性判斷 → 優先序分數的合併規則，純函式邏輯，寫單元測試覆蓋幾種組合（高CVSS可達、高CVSS不可達、低CVSS可達...）
 8. **Report Generator**：把排序後的結果輸出成 Markdown 報告，先求可讀，不求美觀
 9. **CLI 串整條 pipeline**：`cli.py` 接受目標 repo 路徑，依序呼叫 1→2→4→6→7→8，產出最終報告檔案，跑通端到端流程

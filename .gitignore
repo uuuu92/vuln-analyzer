@@ -19,6 +19,9 @@ venv/
 *.report.md
 trivy-output.json
 
+# Manual-mode LLM prompt/response working files (generated per run, not source)
+manual_llm_runs/
+
 # Editors / OS
 .vscode/
 .idea/
