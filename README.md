@@ -27,17 +27,31 @@ trivy --version
 
 ## 使用
 
-**預設（API 模式，會呼叫 Claude API，有費用，估算見 [ARCHITECTURE.md §2.1](ARCHITECTURE.md#21-llm-費用估算)）：**
+工具支援兩種 LLM 情境分析模式，差別只在「誰呼叫 LLM」，前面的 Scanner / Context Locator / Risk Ranker / Report Generator 完全共用同一套邏輯。
+
+### 模式 A：API 模式（預設，自動化，有費用）
 
 ```powershell
 python -m vuln_analyzer.cli <目標 repo 路徑> -o report.md
 ```
 
-**手動模式（不用 API key，不花錢，要自己把 prompt 貼給 LLM）：**
+流程全自動：掃描 → 找情境 → 直接呼叫 Claude API 判斷每個漏洞是否可觸發 → 排序 → 寫出報告。會實際呼叫 Claude API，有費用（估算見 [ARCHITECTURE.md §2.1](ARCHITECTURE.md#21-llm-費用估算)，用預設的 Haiku 5.5 模型，一般中小型 repo 大概幾分錢美金等級）。
+
+可選參數：`--model` 換模型（預設 `claude-haiku-5-5`）、`-o` 換輸出路徑。
+
+### 模式 B：手動模式（不用 API key，零成本，手動貼給 LLM）
 
 ```powershell
 python -m vuln_analyzer.cli <目標 repo 路徑> -o report.md --llm-mode manual --manual-dir manual_llm_runs
 ```
+
+1. **第一次執行**：工具掃描完後，把每個漏洞的 prompt 存成 `manual_llm_runs/<CVE>__<package>.prompt.md`，並印出哪些漏洞還缺回覆；此時不會生成報告。
+2. **手動操作**：把每個 `.prompt.md` 的內容貼到任意 LLM 聊天介面（claude.ai、ChatGPT 皆可），把回覆的 JSON 存成同名的 `.response.json`。
+3. **再執行同一條指令**：所有回覆都齊了，就會正式生成報告。
+
+適合在正式接 API、產生費用之前，先驗證整個 pipeline 的判斷邏輯是否合理。
+
+`scripts/manual_llm_run.py` 是更輕量的開發用工具（`generate`/`show`/`api` 三個子指令），可以單獨測某一步，不用跑整條 pipeline。
 
 第一次跑會把每個漏洞的 prompt 存成 `manual_llm_runs/*.prompt.md`，並印出哪些漏洞還缺回覆。把 prompt 內容貼給 LLM，將回覆的 JSON 存成同名的 `*.response.json`，用同一條指令再跑一次就會把報告生出來。
 
