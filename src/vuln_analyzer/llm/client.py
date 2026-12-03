@@ -12,19 +12,46 @@ Two ways to get a Verdict:
   read_verdict_responses() reads back the pasted JSON reply. No API key and
   no billed calls - useful for validating the prompt/response shape before
   wiring up automated calls.
-- api mode: not implemented yet (ARCHITECTURE.md step 6 follow-up) - once
-  manual mode has been validated, add an `anthropic` Messages call that
-  reuses build_prompt() / parse_verdict_response() unchanged.
+- api mode: call_api() calls the Claude API directly (billed). It reuses
+  build_prompt() / parse_verdict_response() unchanged, so the prompt and
+  parsing logic never diverge between the two modes.
 """
 
 import json
+import os
+import re
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from vuln_analyzer.models import ContextInfo, Finding, Verdict
+
+try:
+    import anthropic
+except ImportError:  # pragma: no cover - anthropic is in requirements.txt
+    anthropic = None
+
+load_dotenv()
 
 PROMPT_TEMPLATE_PATH = Path(__file__).parent / "prompts" / "context_analysis.md"
 
 _REQUIRED_VERDICT_FIELDS = {"is_reachable", "confidence", "rationale", "suggested_action"}
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL)
+
+
+def _strip_code_fence(text: str) -> str:
+    """Models sometimes wrap JSON in a ```json ... ``` fence despite being told
+    not to - strip it if present so parsing still works."""
+    match = _CODE_FENCE_RE.match(text.strip())
+    return match.group(1) if match else text
+
+# Cheap, stateless classification+summarization task - see ARCHITECTURE.md 2.1.
+DEFAULT_MODEL = "claude-haiku-5-5"
+
+
+class LLMClientError(RuntimeError):
+    """Raised when the Claude API call can't be made or fails."""
 
 
 def build_prompt(finding: Finding, context: ContextInfo) -> str:
@@ -45,7 +72,7 @@ def build_prompt(finding: Finding, context: ContextInfo) -> str:
 def parse_verdict_response(response_text: str) -> Verdict:
     """Parse the model's JSON reply into a Verdict. Raises ValueError on bad input."""
     try:
-        data = json.loads(response_text)
+        data = json.loads(_strip_code_fence(response_text))
     except json.JSONDecodeError as exc:
         raise ValueError(f"LLM response is not valid JSON: {exc}") from exc
 
@@ -102,3 +129,38 @@ def read_verdict_responses(
             response_path.read_text(encoding="utf-8")
         )
     return verdicts
+
+
+def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MODEL) -> Verdict:
+    """Call the Claude API directly and parse its reply into a Verdict. Billed.
+
+    Requires ANTHROPIC_API_KEY to be set (picked up from a local .env file via
+    load_dotenv(), or from the real environment). Raises LLMClientError if the
+    SDK isn't installed or the API call fails.
+    """
+    if anthropic is None:
+        raise LLMClientError(
+            "the 'anthropic' package isn't installed; run `pip install -r requirements.txt`."
+        )
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise LLMClientError(
+            "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill in your key."
+        )
+
+    prompt = build_prompt(finding, context)
+    try:
+        response = anthropic.Anthropic().messages.create(
+            model=model,
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except anthropic.APIStatusError as exc:
+        raise LLMClientError(f"Claude API returned an error: {exc}") from exc
+    except anthropic.APIConnectionError as exc:
+        raise LLMClientError(f"Could not reach the Claude API: {exc}") from exc
+
+    text = "".join(block.text for block in response.content if block.type == "text").strip()
+    if not text:
+        raise LLMClientError("Claude API response had no text content to parse.")
+
+    return parse_verdict_response(text)
