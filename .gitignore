@@ -16,6 +16,7 @@ venv/
 .ruff_cache/
 
 # Scan outputs (may contain local filesystem paths / internal package names)
+report.md
 *.report.md
 trivy-output.json
 
