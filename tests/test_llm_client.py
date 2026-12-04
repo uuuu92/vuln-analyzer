@@ -171,3 +171,68 @@ def test_call_api_requires_an_api_key(monkeypatch):
     context = ContextInfo(is_imported=False, is_called=False, snippets=[])
     with pytest.raises(LLMClientError, match="ANTHROPIC_API_KEY"):
         call_api(FINDING, context)
+
+
+class _FakeMessagesSequence:
+    """Returns a different canned response on each successive create() call -
+    simulates a flaky first reply (e.g. unescaped quote breaking the JSON)
+    followed by a clean one, to test call_api's one retry."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.call_count = 0
+
+    def create(self, **kwargs):
+        response = self._responses[self.call_count]
+        self.call_count += 1
+        return response
+
+
+def test_call_api_retries_once_after_a_malformed_reply(monkeypatch):
+    bad_response = type(
+        "FakeResponse",
+        (),
+        {"content": [_FakeBlock("text", '{"is_reachable": false, "rationale": "oops')], "stop_reason": "end_turn"},
+    )()
+    good_payload = json.dumps(
+        {
+            "is_reachable": False,
+            "confidence": "high",
+            "rationale": "retry succeeded",
+            "suggested_action": "none needed",
+        }
+    )
+    good_response = type(
+        "FakeResponse", (), {"content": [_FakeBlock("text", good_payload)], "stop_reason": "end_turn"}
+    )()
+
+    fake_messages = _FakeMessagesSequence([bad_response, good_response])
+    fake_client = type("FakeClient", (), {"messages": fake_messages})()
+
+    monkeypatch.setattr(llm_client.anthropic, "Anthropic", lambda: fake_client)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+
+    context = ContextInfo(is_imported=False, is_called=False, snippets=[])
+    verdict = call_api(FINDING, context)
+
+    assert fake_messages.call_count == 2
+    assert verdict.rationale == "retry succeeded"
+
+
+def test_call_api_raises_after_two_malformed_replies(monkeypatch):
+    bad_response = type(
+        "FakeResponse",
+        (),
+        {"content": [_FakeBlock("text", "not json at all")], "stop_reason": "end_turn"},
+    )()
+    fake_messages = _FakeMessagesSequence([bad_response, bad_response])
+    fake_client = type("FakeClient", (), {"messages": fake_messages})()
+
+    monkeypatch.setattr(llm_client.anthropic, "Anthropic", lambda: fake_client)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+
+    context = ContextInfo(is_imported=False, is_called=False, snippets=[])
+    with pytest.raises(LLMClientError, match="not valid JSON"):
+        call_api(FINDING, context)
+
+    assert fake_messages.call_count == 2

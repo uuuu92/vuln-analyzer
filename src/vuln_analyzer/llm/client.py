@@ -131,23 +131,9 @@ def read_verdict_responses(
     return verdicts
 
 
-def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MODEL) -> Verdict:
-    """Call the Claude API directly and parse its reply into a Verdict. Billed.
-
-    Requires ANTHROPIC_API_KEY to be set (picked up from a local .env file via
-    load_dotenv(), or from the real environment). Raises LLMClientError if the
-    SDK isn't installed or the API call fails.
-    """
-    if anthropic is None:
-        raise LLMClientError(
-            "the 'anthropic' package isn't installed; run `pip install -r requirements.txt`."
-        )
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise LLMClientError(
-            "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill in your key."
-        )
-
-    prompt = build_prompt(finding, context)
+def _call_api_once(prompt: str, model: str) -> Verdict:
+    """One API call + parse attempt. Raises LLMClientError on any failure,
+    with enough detail (stop_reason, raw text) to diagnose it."""
     try:
         response = anthropic.Anthropic().messages.create(
             model=model,
@@ -176,3 +162,31 @@ def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MOD
         raise LLMClientError(
             f"{exc} (stop_reason={response.stop_reason!r}, raw text: {text[:200]!r})"
         ) from exc
+
+
+def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MODEL) -> Verdict:
+    """Call the Claude API directly and parse its reply into a Verdict. Billed.
+
+    Requires ANTHROPIC_API_KEY to be set (picked up from a local .env file via
+    load_dotenv(), or from the real environment). Raises LLMClientError if the
+    SDK isn't installed or the API call fails.
+
+    Retries once on a malformed reply (truncated output, or - observed in
+    practice - an unescaped quote inside a JSON string value): this is a
+    one-off sampling slip, not a persistent error, so a second attempt is
+    worth the extra call before giving up.
+    """
+    if anthropic is None:
+        raise LLMClientError(
+            "the 'anthropic' package isn't installed; run `pip install -r requirements.txt`."
+        )
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise LLMClientError(
+            "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill in your key."
+        )
+
+    prompt = build_prompt(finding, context)
+    try:
+        return _call_api_once(prompt, model)
+    except LLMClientError:
+        return _call_api_once(prompt, model)

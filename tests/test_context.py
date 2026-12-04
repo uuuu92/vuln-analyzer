@@ -59,11 +59,11 @@ def test_jinja2_is_imported_and_called_in_second_demo_repo():
     assert context.snippets
 
 
-def test_cryptography_is_imported_but_never_called_in_second_demo_repo():
+def test_werkzeug_is_imported_but_never_called_in_second_demo_repo():
     """Third ground-truth category: imported at the top but never used, so
     is_imported=True while is_called stays False - the LLM layer should treat
     this the same as "not reachable", not be swayed by is_imported alone."""
-    context = locate_usage(str(DEMO_REPO_2), "cryptography")
+    context = locate_usage(str(DEMO_REPO_2), "werkzeug")
     assert context.is_imported is True
     assert context.is_called is False
 
