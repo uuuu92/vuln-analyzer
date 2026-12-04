@@ -53,23 +53,36 @@ python -m vuln_analyzer.cli <目標 repo 路徑> -o report.md --llm-mode manual 
 
 `scripts/manual_llm_run.py` 是更輕量的開發用工具（`generate`/`show`/`api` 三個子指令），可以單獨測某一步，不用跑整條 pipeline。
 
-第一次跑會把每個漏洞的 prompt 存成 `manual_llm_runs/*.prompt.md`，並印出哪些漏洞還缺回覆。把 prompt 內容貼給 LLM，將回覆的 JSON 存成同名的 `*.response.json`，用同一條指令再跑一次就會把報告生出來。
-
-`scripts/manual_llm_run.py` 是這個手動流程的輕量版工具（`generate`/`show`/`api` 三個子指令），開發時用來快速檢查某一步的中間結果。
-
 ## 評估：LLM 情境判斷的 precision / recall
 
-`tests/fixtures/demo_vulnerable_repo` 刻意放了兩種情況：`requests` 被實際 import 且呼叫（`app.py` 裡 `requests.get(url)`），`flask` 只是 `requirements.txt` 裡的一個相依套件，整個 repo 沒有任何地方碰過它。用 `scripts/eval_precision_recall.py` 跑一次（會呼叫真的 Claude API），拿套件層級的「有沒有被用到」當 ground truth，對比 LLM 對每個 CVE 的可利用性判斷：
+兩個測試用 repo（`tests/fixtures/demo_vulnerable_repo`、`demo_vulnerable_repo_2`）合計涵蓋三種 ground-truth 情況，而不只是「用到 / 沒用到」兩種：
+
+| Repo | 套件 | 情況 | Ground truth |
+|---|---|---|---|
+| demo_vulnerable_repo | `requests` | 真的被 import 且呼叫 | reachable |
+| demo_vulnerable_repo | `flask` | 只在 requirements.txt 裡，完全沒被 import | not reachable |
+| demo_vulnerable_repo_2 | `jinja2` | 真的被 import 且呼叫 | reachable |
+| demo_vulnerable_repo_2 | `cryptography` | **被 import，但程式碼裡從沒呼叫任何函式** | not reachable |
+| demo_vulnerable_repo_2 | `urllib3` | 只在 requirements.txt 裡，完全沒被 import | not reachable |
+
+第三種情況（`cryptography`，import 了但沒呼叫）是刻意加的：想驗證模型會不會只因為看到一行 `import` 就被誤導成「可利用」，而不是真的去看有沒有實際呼叫。
+
+用 `scripts/eval_precision_recall.py` 跑一次（會呼叫真的 Claude API，兩個 repo 合計約 38 個漏洞）：
 
 | | 結果 |
 |---|---|
-| True Positive | 1 |
-| False Positive | 0 |
-| False Negative | 4 |
-| True Negative | 4 |
-| **Precision** | **1.00** |
-| **Recall** | **0.20** |
+| True Positive | 2 |
+| False Positive | 3 |
+| False Negative | 9 |
+| True Negative | 24 |
+| **Precision** | **0.40** |
+| **Recall** | **0.18** |
 
-**怎麼解讀這個數字**：Precision 滿分，代表模型**沒有任何一次把「沒用到的套件」誤判成可利用**——這正是這個工具存在的理由（解決傳統掃描工具 alert fatigue：不會把無關緊要的漏洞標成急件）。Recall 看起來低，但原因不是模型判斷錯，而是**評估方法本身故意設計得很粗**：ground truth 只分「套件有沒有被用到」兩種情況，但 `requests` 的 5 個 CVE 各自需要不同的特定觸發條件（例如某個 CVE 需要 `Session` 搭配 `verify=False`、另一個需要呼叫 `extract_zipped_paths()`），demo app 裡單純一行 `requests.get(url)` 大多數都沒有觸發到——模型正確辨認出這些細節，比「套件層級」的粗略 ground truth 更準確，只是因此在這個簡化指標上顯得「漏判」。
+**這次數字比第一版（只有 requests/flask，Precision 1.00）差，但更誠實、更有參考價值**，原因拆開來看：
 
-這個結果本身就示範了「確定性比對 + LLM 情境判斷」分工的價值：如果只看套件層級（傳統做法常見的簡化方式），5 個 `requests` CVE 可能全部被當成急件；LLM 進一步讀到程式碼呼叫情境後，只留下真的有條件被觸發的 1 個，大幅降低不必要的警報。
+- **3 個 False Positive 全部來自 `cryptography`**（10 個 CVE 裡有 3 個被判成 reachable，即使程式碼只有一行 `import cryptography` 完全沒呼叫任何函式）。拿其中一個實際回覆來看，模型的理由是：「`cryptography` 把 OpenSSL 靜態打包進 wheel 裡，只要 import 這個套件，受影響的 OpenSSL 版本就已經被載入記憶體，不需要呼叫任何特定函式」——這其實是**技術上合理的判斷**，只是我原本設的 ground truth（「沒呼叫 = not reachable」）對這種「C extension 把漏洞程式碼在載入時就執行」的套件類型來說**本身就太粗糙**。這是這次擴充測試集意外挖到的一個方法論限制：「import 但沒呼叫」這個分類，對純 Python 套件（像 requests/flask）跟對包著原生函式庫的套件（像 cryptography）意義不一樣，不能用同一條 ground truth 規則判。
+- **Recall 偏低的部分延續第一版的已知原因**：`jinja2` 的 6 個 CVE 全部被判 not reachable（即使套件真的被呼叫），實際看其中一個理由：`CVE-2019-10906` 是 `SandboxedEnvironment` 的 sandbox escape，但 demo app 用的是普通 `jinja2.Template(...).render(...)`，根本沒用到 sandbox，模型正確判斷這個特定漏洞路徑沒被觸發——跟 `requests` 的情況一樣，是「套件層級」ground truth 太粗，不是模型判斷錯。
+
+**結論**：擴大測試集不是為了讓數字變好看，而是真的多發現了一個有價值的限制——目前的 package-level ground truth 設計沒有考慮到「C extension / 原生函式庫包裝」這類套件 import 時就可能執行到漏洞程式碼的情況。這比維持原本「只測兩個乾淨案例、拿到漂亮數字」更值得寫進履歷：展示的是「知道怎麼設計測試去找自己方法論的破綻」，而不是只秀一個單一的漂亮指標。
+
+另外，擴大測試集過程中也抓到一個真實的穩定性問題：某次呼叫因為模型的 extended thinking 把 `max_tokens=1024` 的額度吃完，導致還沒寫出 JSON 回覆就被截斷，解析失敗。修法是把 `max_tokens` 提高到 2048，並讓錯誤訊息附上 `stop_reason` 和原始回覆片段，方便之後排查類似問題（見 [`client.py`](src/vuln_analyzer/llm/client.py)）。

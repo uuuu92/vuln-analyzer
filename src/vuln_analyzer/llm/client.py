@@ -151,7 +151,11 @@ def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MOD
     try:
         response = anthropic.Anthropic().messages.create(
             model=model,
-            max_tokens=1024,
+            # 2048, not 1024: some models spend part of the budget on
+            # extended thinking before writing the JSON reply, and a smaller
+            # limit has been observed to cut the response off before any
+            # valid JSON appears (see ARCHITECTURE.md evaluation notes).
+            max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
     except anthropic.APIStatusError as exc:
@@ -161,6 +165,14 @@ def call_api(finding: Finding, context: ContextInfo, *, model: str = DEFAULT_MOD
 
     text = "".join(block.text for block in response.content if block.type == "text").strip()
     if not text:
-        raise LLMClientError("Claude API response had no text content to parse.")
+        raise LLMClientError(
+            f"Claude API response had no text content to parse "
+            f"(stop_reason={response.stop_reason!r})."
+        )
 
-    return parse_verdict_response(text)
+    try:
+        return parse_verdict_response(text)
+    except ValueError as exc:
+        raise LLMClientError(
+            f"{exc} (stop_reason={response.stop_reason!r}, raw text: {text[:200]!r})"
+        ) from exc
